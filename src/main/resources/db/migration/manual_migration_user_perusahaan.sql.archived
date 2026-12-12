@@ -1,0 +1,54 @@
+-- =====================================================================
+-- Migrasi: Pisahkan identitas user dari keanggotaan perusahaan
+-- (membership multi-aktif).  Proyek TIDAK memakai Flyway, jadi jalankan
+-- script ini MANUAL satu kali terhadap database `bengkel`.
+--
+-- Urutan deploy yang aman:
+--   1. Deploy kode baru & start aplikasi sekali.  Hibernate (ddl-auto=update)
+--      akan MEMBUAT tabel `user_perusahaan` namun TIDAK mengisi data dan
+--      TIDAK men-drop kolom lama di `users`.
+--   2. Hentikan/maintenance, lalu jalankan script ini:
+--        psql -d bengkel -f manual_migration_user_perusahaan.sql
+--   3. Start kembali aplikasi.
+--
+-- Catatan: kolom lama `perusahaan_id` di `users` bersifat NOT NULL.  Selama
+-- belum di-drop, INSERT user baru (register/tambah petugas) akan GAGAL karena
+-- kode baru tidak lagi mengisinya.  Karena itu langkah drop di bawah WAJIB.
+-- =====================================================================
+
+BEGIN;
+
+-- 1) Jaring pengaman bila tabel belum dibuat Hibernate.
+CREATE TABLE IF NOT EXISTS user_perusahaan (
+    id            BIGSERIAL PRIMARY KEY,
+    user_id       BIGINT NOT NULL REFERENCES users (id),
+    perusahaan_id BIGINT NOT NULL REFERENCES perusahaan (id),
+    cabang_id     BIGINT REFERENCES cabang (id),
+    role_id       BIGINT REFERENCES role (id),
+    status        VARCHAR(10) DEFAULT '1',
+    joined_at     TIMESTAMP,
+    left_at       TIMESTAMP,
+    created_at    TIMESTAMP,
+    updated_at    TIMESTAMP,
+    CONSTRAINT uq_user_perusahaan UNIQUE (user_id, perusahaan_id)
+);
+
+-- 2) Backfill: setiap baris users -> satu membership (idemponen via NOT EXISTS).
+INSERT INTO user_perusahaan (user_id, perusahaan_id, cabang_id, role_id, status, joined_at, created_at, updated_at)
+SELECT u.id, u.perusahaan_id, u.cabang_id, u.role_id,
+       COALESCE(u.status, '1'),
+       u.created_at, u.created_at, u.updated_at
+FROM users u
+WHERE u.perusahaan_id IS NOT NULL
+  AND NOT EXISTS (
+        SELECT 1 FROM user_perusahaan up
+        WHERE up.user_id = u.id AND up.perusahaan_id = u.perusahaan_id
+  );
+
+-- 3) Lepas kolom tenant-bound dari `users` (identitas saja).
+ALTER TABLE users DROP COLUMN IF EXISTS perusahaan_id;
+ALTER TABLE users DROP COLUMN IF EXISTS cabang_id;
+ALTER TABLE users DROP COLUMN IF EXISTS role_id;
+ALTER TABLE users DROP COLUMN IF EXISTS status;
+
+COMMIT;
